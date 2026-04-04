@@ -45,6 +45,16 @@ class Settings(BaseSettings):
 
     # Security
     approved_directory: Path = Field(..., description="Base directory for projects")
+    working_directory: Optional[Path] = Field(
+        None,
+        description="Initial working directory (where CLAUDE.md lives). Defaults to approved_directory.",
+    )
+    require_mention_in_groups: bool = Field(
+        False, description="Only respond in groups when bot is @mentioned"
+    )
+    allowed_thread_ids: Optional[List[int]] = Field(
+        None, description="Allowed Telegram thread/topic IDs. If set, bot only responds in these topics."
+    )
     allowed_users: Optional[List[int]] = Field(
         None, description="Allowed Telegram user IDs"
     )
@@ -334,7 +344,7 @@ class Settings(BaseSettings):
         env_file=".env", env_file_encoding="utf-8", case_sensitive=False, extra="ignore"
     )
 
-    @field_validator("allowed_users", "notification_chat_ids", mode="before")
+    @field_validator("allowed_users", "notification_chat_ids", "allowed_thread_ids", mode="before")
     @classmethod
     def parse_int_list(cls, v: Any) -> Optional[List[int]]:
         """Parse comma-separated integer lists."""
@@ -373,6 +383,21 @@ class Settings(BaseSettings):
         if not path.is_dir():
             raise ValueError(f"Approved directory is not a directory: {path}")
         return path  # type: ignore[no-any-return]
+
+    @field_validator("working_directory")
+    @classmethod
+    def validate_working_directory(cls, v: Any) -> Optional[Path]:
+        """Ensure working_directory exists and is a directory."""
+        if v is None:
+            return None
+        if isinstance(v, str):
+            v = Path(v)
+        path = v.resolve()
+        if not path.exists():
+            raise ValueError(f"Working directory does not exist: {path}")
+        if not path.is_dir():
+            raise ValueError(f"Working directory is not a directory: {path}")
+        return path
 
     @field_validator("mcp_config_path", mode="before")
     @classmethod
@@ -591,3 +616,8 @@ class Settings(BaseSettings):
         if "/" in path_or_name or path_or_name.endswith(".bin"):
             return path_or_name
         return str(Path.home() / ".cache" / "whisper-cpp" / f"ggml-{path_or_name}.bin")
+
+    @property
+    def resolved_working_directory(self) -> Path:
+        """Working directory: WORKING_DIRECTORY if set, else APPROVED_DIRECTORY."""
+        return self.working_directory if self.working_directory is not None else self.approved_directory

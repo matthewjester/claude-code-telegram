@@ -25,6 +25,10 @@ async def auth_middleware(handler: Callable, event: Any, data: Dict[str, Any]) -
         else None
     )
 
+    # Determine if we should suppress welcome/error messages (groups)
+    is_group = event.effective_chat and event.effective_chat.type in ("group", "supergroup")
+    skip_welcome = is_group
+
     if not user_id:
         logger.warning("No user information in update")
         return
@@ -35,7 +39,7 @@ async def auth_middleware(handler: Callable, event: Any, data: Dict[str, Any]) -
 
     if not auth_manager:
         logger.error("Authentication manager not available in middleware context")
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 "🔒 Authentication system unavailable. Please try again later."
             )
@@ -82,8 +86,8 @@ async def auth_middleware(handler: Callable, event: Any, data: Dict[str, Any]) -
             auth_provider=session.auth_provider if session else None,
         )
 
-        # Welcome message for new session
-        if event.effective_message:
+        # Welcome message for new session (skip_welcome already set above)
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 f"🔓 Welcome! You are now authenticated.\n"
                 f"Session started at {datetime.now(UTC).strftime('%H:%M:%S UTC')}"
@@ -96,7 +100,7 @@ async def auth_middleware(handler: Callable, event: Any, data: Dict[str, Any]) -
         # Authentication failed
         logger.warning("Authentication failed", user_id=user_id, username=username)
 
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 "🔒 <b>Authentication Required</b>\n\n"
                 "You are not authorized to use this bot.\n"
@@ -115,9 +119,11 @@ async def require_auth(handler: Callable, event: Any, data: Dict[str, Any]) -> A
     """
     user_id = event.effective_user.id if event.effective_user else None
     auth_manager = data.get("auth_manager")
+    is_group = event.effective_chat and event.effective_chat.type in ("group", "supergroup")
+    skip_welcome = is_group
 
     if not auth_manager or not auth_manager.is_authenticated(user_id):
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 "🔒 Authentication required to use this command."
             )
@@ -134,15 +140,17 @@ async def admin_required(handler: Callable, event: Any, data: Dict[str, Any]) ->
     """
     user_id = event.effective_user.id if event.effective_user else None
     auth_manager = data.get("auth_manager")
+    is_group = event.effective_chat and event.effective_chat.type in ("group", "supergroup")
+    skip_welcome = is_group
 
     if not auth_manager or not auth_manager.is_authenticated(user_id):
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text("🔒 Authentication required.")
         return
 
     session = auth_manager.get_session(user_id)
     if not session or not session.user_info:
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 "🔒 Session information unavailable."
             )
@@ -151,7 +159,7 @@ async def admin_required(handler: Callable, event: Any, data: Dict[str, Any]) ->
     # Check for admin permissions (placeholder logic)
     permissions = session.user_info.get("permissions", [])
     if "admin" not in permissions:
-        if event.effective_message:
+        if event.effective_message and not skip_welcome:
             await event.effective_message.reply_text(
                 "🔒 <b>Admin Access Required</b>\n\n"
                 "This command requires administrator privileges.",
