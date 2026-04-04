@@ -148,6 +148,22 @@ class MessageOrchestrator:
             is_sync_bypass = handler.__name__ == "sync_threads"
             is_start_bypass = handler.__name__ in {"start_command", "agentic_start"}
             message_thread_id = self._extract_message_thread_id(update)
+            # PATCH: Filter by allowed_thread_ids (DMs always pass)
+            import logging as _lg
+            _lg.getLogger("THREAD_FILTER").warning(f"thread_id={message_thread_id} allowed={self.settings.allowed_thread_ids}")
+            if self.settings.allowed_thread_ids is not None and message_thread_id is not None:
+                if message_thread_id not in self.settings.allowed_thread_ids:
+                    _lg.getLogger("THREAD_FILTER").warning(f"BLOCKED thread {message_thread_id}")
+                    return  # silently ignore messages from other topics
+            # PATCH: Require @mention in groups
+            if self.settings.require_mention_in_groups and update.effective_chat and update.effective_chat.type in ("group", "supergroup"):
+                msg = update.effective_message
+                bot_username = context.bot.username or ""
+                mentioned = msg and msg.text and f"@{bot_username}" in msg.text
+                if not mentioned:
+                    return  # silently ignore non-mentioned messages in groups
+                else:
+                    _lg.getLogger("THREAD_FILTER").warning(f"ALLOWED thread {message_thread_id}")
             should_enforce = self.settings.enable_project_threads
 
             if should_enforce:
@@ -528,7 +544,7 @@ class MessageOrchestrator:
                 except Exception:
                     sync_line = "\n\n🧵 Topic sync failed. Run /sync_threads to retry."
         current_dir = context.user_data.get(
-            "current_directory", self.settings.approved_directory
+            "current_directory", self.settings.resolved_working_directory
         )
         dir_display = f"<code>{current_dir}/</code>"
 
@@ -557,7 +573,7 @@ class MessageOrchestrator:
     ) -> None:
         """Compact one-line status, no buttons."""
         current_dir = context.user_data.get(
-            "current_directory", self.settings.approved_directory
+            "current_directory", self.settings.resolved_working_directory
         )
         dir_display = str(current_dir)
 
@@ -965,7 +981,7 @@ class MessageOrchestrator:
             return
 
         current_dir = context.user_data.get(
-            "current_directory", self.settings.approved_directory
+            "current_directory", self.settings.resolved_working_directory
         )
         session_id = context.user_data.get("claude_session_id")
 
@@ -1235,7 +1251,7 @@ class MessageOrchestrator:
             return
 
         current_dir = context.user_data.get(
-            "current_directory", self.settings.approved_directory
+            "current_directory", self.settings.resolved_working_directory
         )
         session_id = context.user_data.get("claude_session_id")
 
@@ -1447,7 +1463,7 @@ class MessageOrchestrator:
             return
 
         current_dir = context.user_data.get(
-            "current_directory", self.settings.approved_directory
+            "current_directory", self.settings.resolved_working_directory
         )
         session_id = context.user_data.get("claude_session_id")
         force_new = bool(context.user_data.get("force_new_session"))

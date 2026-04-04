@@ -309,6 +309,42 @@ class ClaudeSDKManager:
                     path=str(claude_md_path),
                 )
 
+            # PATCH: Auto-load memory files into system prompt
+            import datetime as _dt
+            _memory_parts = []
+            _memory_md = Path(working_directory) / 'MEMORY.md'
+            if _memory_md.exists():
+                _mc = _memory_md.read_text(encoding='utf-8')
+                if _mc.strip():
+                    _memory_parts.append('## Your persistent memory (MEMORY.md):\n' + _mc)
+            for _fname in ['learning/approved-patterns.md', 'learning/rejected-patterns.md']:
+                _fpath = Path(working_directory) / _fname
+                if _fpath.exists():
+                    _mc = _fpath.read_text(encoding='utf-8')
+                    if _mc.strip():
+                        _memory_parts.append('## ' + _fname + ':\n' + _mc)
+            _today = Path(working_directory) / 'memory' / (_dt.date.today().isoformat() + '.md')
+            if _today.exists():
+                _mc = _today.read_text(encoding='utf-8')
+                if _mc.strip():
+                    _memory_parts.append('## Today memory:\n' + _mc)
+            if _memory_parts:
+                base_prompt += '\n\n---\n# AUTO-LOADED MEMORY\n\n' + '\n\n'.join(_memory_parts)
+                logger.info('Loaded memory files into prompt', count=len(_memory_parts))
+
+            # PATCH: Auto-load skills list into system prompt
+            _skills_dir = Path(working_directory) / 'skills'
+            if _skills_dir.exists():
+                _skill_entries = []
+                for _sd in sorted(_skills_dir.iterdir()):
+                    _sm = _sd / 'SKILL.md'
+                    if _sm.exists():
+                        _first_line = _sm.read_text(encoding='utf-8').split('\n')[0].replace('#', '').strip()
+                        _skill_entries.append(f'- **{_sd.name}**: {_first_line} — read `skills/{_sd.name}/SKILL.md` for full instructions')
+                if _skill_entries:
+                    base_prompt += '\n\n---\n# YOUR CUSTOM SKILLS (in skills/ directory)\n\nThese are YOUR specialized workflows. When a task matches, read the SKILL.md file first.\n\n' + '\n'.join(_skill_entries)
+                    logger.info('Loaded skills list into prompt', count=len(_skill_entries))
+
             # When DISABLE_TOOL_VALIDATION=true, pass None for allowed/disallowed
             # tools so the SDK does not restrict tool usage (e.g. MCP tools).
             if self.config.disable_tool_validation:
