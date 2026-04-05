@@ -1357,7 +1357,7 @@ class MessageOrchestrator:
     async def agentic_photo(
         self, update: Update, context: ContextTypes.DEFAULT_TYPE
     ) -> None:
-        """Process photo -> Claude, minimal chrome."""
+        """Process photo -> save to file -> Claude reads via Read tool (prevents session corruption)."""
         user_id = update.effective_user.id
 
         features = context.bot_data.get("features")
@@ -1372,26 +1372,46 @@ class MessageOrchestrator:
         progress_msg = await update.message.reply_text("Working...")
 
         try:
+            import base64, hashlib, os
+            from pathlib import Path
+
             photo = update.message.photo[-1]
             processed_image = await image_handler.process_image(
                 photo, update.message.caption
             )
-            fmt = processed_image.metadata.get("format", "png")
-            images = [
-                {
-                    "data": processed_image.base64_data,
-                    "media_type": _MEDIA_TYPE_MAP.get(fmt, "image/png"),
-                }
-            ]
 
+            # Save image to file instead of passing base64 to Claude
+            current_dir = context.user_data.get(
+                "current_directory", self.settings.resolved_working_directory
+            )
+            img_dir = Path(current_dir) / "inbox-images"
+            img_dir.mkdir(exist_ok=True)
+
+            img_hash = hashlib.md5(processed_image.base64_data.encode()[:1000]).hexdigest()[:8]
+            fmt = processed_image.metadata.get("format", "png")
+            img_filename = f"img_{img_hash}.{fmt}"
+            img_path = img_dir / img_filename
+
+            # Decode and save
+            img_bytes = base64.b64decode(processed_image.base64_data)
+            img_path.write_bytes(img_bytes)
+
+            caption = update.message.caption or ""
+            prompt = f"Пользователь отправил изображение. Файл сохранён: {img_path}\nИспользуй Read tool чтобы посмотреть картинку: Read({img_path})\n"
+            if caption:
+                prompt += f"Подпись пользователя: {caption}"
+            else:
+                prompt += "Подписи нет. Проанализируй картинку и ответь."
+
+            # Send as TEXT-ONLY message (no images= parameter)
             await self._handle_agentic_media_message(
                 update=update,
                 context=context,
-                prompt=processed_image.prompt,
+                prompt=prompt,
                 progress_msg=progress_msg,
                 user_id=user_id,
                 chat=chat,
-                images=images,
+                images=None,  # NO base64 images — prevents session corruption
             )
 
         except Exception as e:
