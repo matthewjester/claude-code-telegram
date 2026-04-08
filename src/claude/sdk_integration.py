@@ -642,14 +642,20 @@ class ClaudeSDKManager:
 
             is_api_error = api_error_match is not None
             api_error_type = None
+            api_request_id = None
             if is_api_error:
                 code = api_error_match.group(1)
                 api_error_type = f"api_{code}"
+                # Extract request_id from original error JSON (Anthropic support reference)
+                req_id_match = re.search(r'"request_id":"(req_[A-Za-z0-9]+)"', content)
+                if req_id_match:
+                    api_request_id = req_id_match.group(1)
                 logger.warning(
                     "Claude CLI returned API error as content",
                     api_status=code,
                     session_id=final_session_id,
                     duration_ms=duration_ms,
+                    request_id=api_request_id,
                 )
                 if code == "529":
                     content = (
@@ -684,6 +690,10 @@ class ClaudeSDKManager:
                         f"⚠️ Anthropic API временно недоступен (HTTP {code}). "
                         "Попробуй снова через 1-2 минуты."
                     )
+
+                # Append request_id footer for Anthropic support reference
+                if api_request_id:
+                    content = f"{content}\n\n<code>req_id: {api_request_id}</code>"
 
             return ClaudeResponse(
                 content=content,
