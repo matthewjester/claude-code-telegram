@@ -629,14 +629,14 @@ class ClaudeSDKManager:
                 content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
 
             # Detect Claude CLI API error fall-through.
-            # When CLI exhausts internal retries on Anthropic 5xx, it gives up
-            # and writes "API Error: 5xx {...}" as if it were the assistant answer.
+            # When CLI exhausts internal retries on Anthropic 4xx/5xx, it gives up
+            # and writes "API Error: <code> {...}" as if it were the assistant answer.
             # Without this guard the bot forwards that JSON straight to Telegram
             # (handlers don't check is_error before sending content).
             api_error_match = None
             if isinstance(content, str):
                 api_error_match = re.search(
-                    r'API Error:\s*(5\d\d)\s+\{"type":"error"',
+                    r'API Error:\s*([45]\d\d)\s+\{"type":"error"',
                     content,
                 )
 
@@ -655,6 +655,29 @@ class ClaudeSDKManager:
                     content = (
                         "⚠️ Anthropic API временно перегружен (HTTP 529 Overloaded). "
                         "Попробуй снова через 1-2 минуты."
+                    )
+                elif code == "429":
+                    content = (
+                        "⚠️ Превышен лимит запросов к Anthropic API (HTTP 429 Rate Limit). "
+                        "Квота Claude Max 20x обновляется раз в 5 часов. "
+                        "Попробуй через 15-30 минут или проверь session bomb."
+                    )
+                elif code in ("401", "403"):
+                    content = (
+                        f"🔴 Ошибка авторизации Anthropic API (HTTP {code}). "
+                        "OAuth credentials могут быть invalid или revoked. "
+                        "Проверь /root/.claude/.credentials.json или перелогинься."
+                    )
+                elif code == "400":
+                    content = (
+                        "⚠️ Запрос отклонён Anthropic API (HTTP 400 Bad Request). "
+                        "Возможно session jsonl corrupt или prompt malformed. "
+                        "Попробуй /new для fresh session."
+                    )
+                elif code.startswith("4"):
+                    content = (
+                        f"⚠️ Anthropic API отклонил запрос (HTTP {code}). "
+                        "Проверь журнал бота для деталей."
                     )
                 else:
                     content = (
