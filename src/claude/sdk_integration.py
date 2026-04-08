@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
@@ -627,6 +628,40 @@ class ClaudeSDKManager:
                 tools_summary = ", ".join(unique_tool_names) or "unknown"
                 content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
 
+            # Detect Claude CLI API error fall-through.
+            # When CLI exhausts internal retries on Anthropic 5xx, it gives up
+            # and writes "API Error: 5xx {...}" as if it were the assistant answer.
+            # Without this guard the bot forwards that JSON straight to Telegram
+            # (handlers don't check is_error before sending content).
+            api_error_match = None
+            if isinstance(content, str):
+                api_error_match = re.search(
+                    r'API Error:\s*(5\d\d)\s+\{"type":"error"',
+                    content,
+                )
+
+            is_api_error = api_error_match is not None
+            api_error_type = None
+            if is_api_error:
+                code = api_error_match.group(1)
+                api_error_type = f"api_{code}"
+                logger.warning(
+                    "Claude CLI returned API error as content",
+                    api_status=code,
+                    session_id=final_session_id,
+                    duration_ms=duration_ms,
+                )
+                if code == "529":
+                    content = (
+                        "⚠️ Anthropic API временно перегружен (HTTP 529 Overloaded). "
+                        "Попробуй снова через 1-2 минуты."
+                    )
+                else:
+                    content = (
+                        f"⚠️ Anthropic API временно недоступен (HTTP {code}). "
+                        "Попробуй снова через 1-2 минуты."
+                    )
+
             return ClaudeResponse(
                 content=content,
                 session_id=final_session_id,
@@ -639,6 +674,8 @@ class ClaudeSDKManager:
                         if isinstance(m, (UserMessage, AssistantMessage))
                     ]
                 ),
+                is_error=is_api_error,
+                error_type=api_error_type,
                 tools_used=tools_used,
                 interrupted=interrupted,
             )
