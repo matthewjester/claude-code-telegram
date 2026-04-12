@@ -333,18 +333,63 @@ class ClaudeSDKManager:
                 base_prompt += '\n\n---\n# AUTO-LOADED MEMORY\n\n' + '\n\n'.join(_memory_parts)
                 logger.info('Loaded memory files into prompt', count=len(_memory_parts))
 
-            # PATCH: Auto-load skills list into system prompt
-            _skills_dir = Path(working_directory) / 'skills'
-            if _skills_dir.exists():
-                _skill_entries = []
-                for _sd in sorted(_skills_dir.iterdir()):
-                    _sm = _sd / 'SKILL.md'
-                    if _sm.exists():
-                        _first_line = _sm.read_text(encoding='utf-8').split('\n')[0].replace('#', '').strip()
-                        _skill_entries.append(f'- **{_sd.name}**: {_first_line} — read `skills/{_sd.name}/SKILL.md` for full instructions')
-                if _skill_entries:
-                    base_prompt += '\n\n---\n# YOUR CUSTOM SKILLS (in skills/ directory)\n\nThese are YOUR specialized workflows. When a task matches, read the SKILL.md file first.\n\n' + '\n'.join(_skill_entries)
-                    logger.info('Loaded skills list into prompt', count=len(_skill_entries))
+
+            # NEW PATCH 2026-04-11: Supermemory semantic search (credential-safe, fail-open)
+            try:
+                import re as _re
+                import json as _json
+                _SECRET_RE = _re.compile(
+                    r"sk_(?:live|test)_[A-Za-z0-9]{20,}"
+                    r"|sk-(?:ant-)?[A-Za-z0-9_-]{20,}"
+                    r"|ghp_[A-Za-z0-9]{30,}"
+                    r"|github_pat_[A-Za-z0-9_]{50,}"
+                    r"|gh[ousr]_[A-Za-z0-9]{30,}"
+                    r"|AKIA[0-9A-Z]{16}"
+                    r"|xox[baprs]-[A-Za-z0-9-]{10,}"
+                    r"|AIza[A-Za-z0-9_-]{35}"
+                    r"|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+                    r"|Bearer [A-Za-z0-9._~+/-]{20,}"
+                    r"|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
+                )
+                if prompt and len(prompt) >= 15 and not _SECRET_RE.search(prompt):
+                    _sm_cfg = Path("/root/.supermemory-claude/config.json")
+                    if _sm_cfg.exists():
+                        _sm_data = _json.loads(_sm_cfg.read_text())
+                        _sm_key = _sm_data.get("apiKey", "")
+                        if _sm_key:
+                            import httpx as _httpx
+                            async with _httpx.AsyncClient(timeout=3.0) as _c:
+                                _r = await _c.post(
+                                    "https://api.supermemory.ai/v3/search",
+                                    headers={
+                                        "Authorization": "Bearer " + _sm_key,
+                                        "Content-Type": "application/json",
+                                    },
+                                    json={
+                                        "q": prompt[:500],
+                                        "limit": 3,
+                                        "containerTags": ["mat_personal"],
+                                    },
+                                )
+                                if _r.status_code == 200:
+                                    _hits = _r.json().get("results", []) or []
+                                    _sm_parts = []
+                                    for _h in _hits[:3]:
+                                        _score = _h.get("score", 0) or 0
+                                        if _score > 0.55:
+                                            _title = (_h.get("title") or "").strip()
+                                            _chunks = _h.get("chunks") or []
+                                            _snippet = ""
+                                            if _chunks:
+                                                _raw = (_chunks[0].get("content") or "").strip()
+                                                _snippet = _raw[:400]
+                                            _score_txt = "{:.2f}".format(_score)
+                                            _sm_parts.append("- [" + _score_txt + "] " + _title + "\n  " + _snippet)
+                                    if _sm_parts:
+                                        base_prompt += "\n\n---\n# RELEVANT PRIOR MEMORIES (semantic search)\n" + "\n\n".join(_sm_parts)
+                                        logger.info("Loaded Supermemory semantic hits", count=len(_sm_parts))
+            except Exception as _e:
+                logger.debug("Supermemory semantic search failed", error=str(_e))
 
             # When DISABLE_TOOL_VALIDATION=true, pass None for allowed/disallowed
             # tools so the SDK does not restrict tool usage (e.g. MCP tools).
@@ -402,6 +447,7 @@ class ClaudeSDKManager:
             # Collect messages via ClaudeSDKClient
             messages: List[Message] = []
             interrupted = False
+            timed_out = False
 
             async def _run_client() -> None:
                 client = ClaudeSDKClient(options)
@@ -528,9 +574,15 @@ class ClaudeSDKManager:
                     run_task.cancel()
                     try:
                         await run_task
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, Exception):
                         pass
-                    raise  # timeout — don't retry
+                    timed_out = True
+                    logger.warning(
+                        "Claude SDK timed out — attempting to salvage partial output",
+                        timeout_seconds=self.config.claude_timeout_seconds,
+                        messages_collected=len(messages),
+                    )
+                    break  # timeout — try to salvage partial stream output
                 except CLIConnectionError as exc:
                     if self._is_retryable_error(exc) and attempt < max_attempts - 1:
                         last_exc = exc
@@ -628,6 +680,25 @@ class ClaudeSDKManager:
                 tools_summary = ", ".join(unique_tool_names) or "unknown"
                 content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
 
+            # Fix A: salvage partial output on timeout
+            if timed_out:
+                if content and content.strip():
+                    content = (
+                        "⚠️ Ответ обрезан по таймауту "
+                        f"({self.config.claude_timeout_seconds}s) — модель не закрыла стрим. "
+                        "Ниже частичный результат:\n\n"
+                        + content
+                    )
+                    logger.info(
+                        "Returning partial output after timeout",
+                        chars=len(content),
+                    )
+                else:
+                    raise ClaudeTimeoutError(
+                        f"Claude SDK timed out after {self.config.claude_timeout_seconds}s "
+                        "(no partial output to salvage)"
+                    )
+
             # Detect Claude CLI API error fall-through.
             # When CLI exhausts internal retries on Anthropic 4xx/5xx, it gives up
             # and writes "API Error: <code> {...}" as if it were the assistant answer.
@@ -694,6 +765,66 @@ class ClaudeSDKManager:
                 # Append request_id footer for Anthropic support reference
                 if api_request_id:
                     content = f"{content}\n\n<code>req_id: {api_request_id}</code>"
+
+                # Auto-recovery hook: mark shared auth state down on auth/rate/overload.
+                # Recovery daemon polls this state and triggers replay on recovery.
+                if code in ("401", "403", "429", "529"):
+                    try:
+                        import sys as _sys
+                        if "/root/claude-agents/scripts" not in _sys.path:
+                            _sys.path.insert(0, "/root/claude-agents/scripts")
+                        import auth_state as _as  # noqa: E402
+                        _kind_map = {"401": "auth_fail", "403": "auth_fail",
+                                     "429": "rate_limit", "529": "api_5xx"}
+                        _as.set_down(f"sdk_api_{code}", _kind_map[code])
+                    except Exception as _e:
+                        logger.warning(
+                            "auth_state.set_down failed",
+                            error=str(_e), api_status=code,
+                        )
+
+            # Auto-recovery hook #2: synthetic auth_error pattern (incident
+            # 2026-04-10 format). CLI sometimes returns model="<synthetic>" with
+            # isApiErrorMessage=true and plain-text content like "Your organization
+            # does not have access to Claude...". The API Error regex above does
+            # NOT match this shape, so we add a second check on content text.
+            if not is_api_error and isinstance(content, str):
+                _lc = content.lower()
+                _synthetic_kind = None
+                if ("organization does not have access" in _lc
+                        or "authentication_failed" in _lc
+                        or "please login again" in _lc):
+                    _synthetic_kind = "auth_fail"
+                elif ("rate_limit" in _lc or "rate limit" in _lc
+                        or "quota" in _lc):
+                    _synthetic_kind = "rate_limit"
+                elif "overloaded" in _lc or "api error: 5" in _lc:
+                    _synthetic_kind = "api_5xx"
+                if _synthetic_kind:
+                    try:
+                        import sys as _sys
+                        if "/root/claude-agents/scripts" not in _sys.path:
+                            _sys.path.insert(0, "/root/claude-agents/scripts")
+                        import auth_state as _as2  # noqa: E402
+                        _as2.set_down(f"sdk_synthetic_{_synthetic_kind}", _synthetic_kind)
+                        logger.warning(
+                            "synthetic auth error detected in content",
+                            error_kind=_synthetic_kind,
+                            content_preview=content[:200],
+                        )
+                        # Replace content with graceful Russian text matching
+                        # the outage_middleware text used elsewhere.
+                        content = (
+                            "⏸ Система на переподключении — подписка/лимиты Anthropic.\n"
+                            "Я запомнил твоё сообщение и отвечу, когда backend вернётся."
+                        )
+                        is_api_error = True
+                        api_error_type = f"synthetic_{_synthetic_kind}"
+                    except Exception as _e:
+                        logger.warning(
+                            "synthetic set_down failed",
+                            error=str(_e), kind=_synthetic_kind,
+                        )
 
             return ClaudeResponse(
                 content=content,
