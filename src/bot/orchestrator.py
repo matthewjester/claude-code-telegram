@@ -1525,6 +1525,20 @@ class MessageOrchestrator:
             claude_response, context, self.settings, user_id
         )
 
+        # Store interaction (voice/photo/document responses — same as agentic_text)
+        storage = context.bot_data.get("storage")
+        if storage:
+            try:
+                await storage.save_claude_interaction(
+                    user_id=user_id,
+                    session_id=claude_response.session_id,
+                    prompt=prompt,
+                    response=claude_response,
+                    ip_address=None,
+                )
+            except Exception as e:
+                logger.warning("Failed to log media interaction", error=str(e))
+
         from .utils.formatting import ResponseFormatter
 
         formatter = ResponseFormatter(self.settings)

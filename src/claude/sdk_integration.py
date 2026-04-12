@@ -705,14 +705,28 @@ class ClaudeSDKManager:
                 content = "\n".join(content_parts).strip()
 
             if not content and tools_used:
-                tool_names = [
-                    tool.get("name", "")
-                    for tool in tools_used
-                    if isinstance(tool.get("name"), str) and tool.get("name")
-                ]
-                unique_tool_names = list(dict.fromkeys(tool_names))
-                tools_summary = ", ".join(unique_tool_names) or "unknown"
-                content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
+                # Try to extract text from ToolResult messages (tool output
+                # may contain the actual answer, e.g. web search results).
+                for msg in reversed(messages):
+                    msg_content = getattr(msg, "content", [])
+                    if isinstance(msg_content, list):
+                        for block in msg_content:
+                            block_text = getattr(block, "text", None)
+                            if block_text and block_text.strip() and len(block_text.strip()) > 30:
+                                content = block_text.strip()
+                                break
+                    elif isinstance(msg_content, str) and len(msg_content.strip()) > 30:
+                        content = msg_content.strip()
+                    if content:
+                        break
+
+                # Last resort: user-friendly generic message (NO internal tool names)
+                if not content:
+                    content = "Готово! Если нужны подробности — спроси, я расскажу."
+                    logger.warning(
+                        "No text content from Claude despite tool usage, using generic fallback",
+                        num_tools=len(tools_used),
+                    )
 
             # Fix A: salvage partial output on timeout
             if timed_out:
@@ -859,6 +873,23 @@ class ClaudeSDKManager:
                             "synthetic set_down failed",
                             error=str(_e), kind=_synthetic_kind,
                         )
+
+            # Content sanitizer: catch known non-user-friendly patterns from Claude
+            _NON_USER_PATTERNS = (
+                "no response requested",
+                "no response needed",
+                "task completed. tools used:",
+                "i don't have any response",
+                "i have nothing to add",
+            )
+            if content and any(
+                content.strip().lower().startswith(p) for p in _NON_USER_PATTERNS
+            ):
+                logger.info(
+                    "Sanitized non-user-friendly response",
+                    original_preview=content[:100],
+                )
+                content = "Готово! Если нужны подробности — спроси."
 
             return ClaudeResponse(
                 content=content,
