@@ -389,7 +389,7 @@ class ClaudeSDKManager:
                                         json={
                                             "q": prompt[:500],
                                             "limit": 3,
-                                            "containerTags": ["mat_personal"],
+                                            "containerTags": ["mat_personal", "claude_agents_factory"],
                                         },
                                     )
                                 if _r.status_code == 200:
