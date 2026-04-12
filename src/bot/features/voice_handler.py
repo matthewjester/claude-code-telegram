@@ -101,7 +101,7 @@ class VoiceHandler:
         )
 
         # Build prompt
-        label = caption if caption else "Voice message transcription:"
+        label = caption if caption else "Пользователь отправил голосовое сообщение. Вот расшифровка. Ответь по-человечески, развёрнуто, на том же языке что и пользователь:"
         prompt = f"{label}\n\n{transcription}"
 
         dur = voice.duration
