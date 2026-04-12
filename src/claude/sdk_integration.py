@@ -43,8 +43,8 @@ from .monitor import _is_claude_internal_path, check_bash_directory_boundary
 
 logger = structlog.get_logger()
 
-# Fallback message when Claude produces no text but did use tools.
-TASK_COMPLETED_MSG = "✅ Task completed. Tools used: {tools_summary}"
+# NOTE: TASK_COMPLETED_MSG removed — it leaked internal tool names to users.
+# See commit dea9caf for history.
 
 
 @dataclass
@@ -705,24 +705,28 @@ class ClaudeSDKManager:
                 content = "\n".join(content_parts).strip()
 
             if not content and tools_used:
-                # Try to extract text from ToolResult messages (tool output
-                # may contain the actual answer, e.g. web search results).
+                # Try to extract text from the LAST AssistantMessage that has
+                # a TextBlock.  Only look at AssistantMessage — never
+                # UserMessage (would echo the user's own prompt back).
                 for msg in reversed(messages):
+                    if not isinstance(msg, AssistantMessage):
+                        continue
                     msg_content = getattr(msg, "content", [])
-                    if isinstance(msg_content, list):
-                        for block in msg_content:
-                            block_text = getattr(block, "text", None)
-                            if block_text and block_text.strip() and len(block_text.strip()) > 30:
-                                content = block_text.strip()
-                                break
-                    elif isinstance(msg_content, str) and len(msg_content.strip()) > 30:
-                        content = msg_content.strip()
+                    if not isinstance(msg_content, list):
+                        continue
+                    for block in msg_content:
+                        if isinstance(block, TextBlock) and block.text.strip():
+                            content = block.text.strip()
+                            break
                     if content:
                         break
 
                 # Last resort: user-friendly generic message (NO internal tool names)
                 if not content:
-                    content = "Готово! Если нужны подробности — спроси, я расскажу."
+                    content = (
+                        "Я выполнил задачу, но не смог сформулировать ответ. "
+                        "Попробуй спросить ещё раз!"
+                    )
                     logger.warning(
                         "No text content from Claude despite tool usage, using generic fallback",
                         num_tools=len(tools_used),
@@ -874,22 +878,33 @@ class ClaudeSDKManager:
                             error=str(_e), kind=_synthetic_kind,
                         )
 
-            # Content sanitizer: catch known non-user-friendly patterns from Claude
-            _NON_USER_PATTERNS = (
+            # Content sanitizer: catch known non-user-friendly patterns from Claude.
+            # Check both startswith (primary match) and full-content search for
+            # patterns that may appear mid-sentence.
+            _SANITIZE_STARTSWITH = (
                 "no response requested",
                 "no response needed",
-                "task completed. tools used:",
                 "i don't have any response",
                 "i have nothing to add",
+                "no further action",
             )
-            if content and any(
-                content.strip().lower().startswith(p) for p in _NON_USER_PATTERNS
+            _SANITIZE_CONTAINS = (
+                "task completed. tools used:",
+                "✅ task completed. tools used:",
+            )
+            _content_lower = content.strip().lower() if content else ""
+            if _content_lower and (
+                any(_content_lower.startswith(p) for p in _SANITIZE_STARTSWITH)
+                or any(p in _content_lower for p in _SANITIZE_CONTAINS)
             ):
                 logger.info(
                     "Sanitized non-user-friendly response",
                     original_preview=content[:100],
                 )
-                content = "Готово! Если нужны подробности — спроси."
+                content = (
+                    "Я выполнил задачу, но не смог сформулировать ответ. "
+                    "Попробуй спросить ещё раз!"
+                )
 
             return ClaudeResponse(
                 content=content,
