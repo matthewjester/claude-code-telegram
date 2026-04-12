@@ -357,22 +357,56 @@ class ClaudeSDKManager:
                         _sm_data = _json.loads(_sm_cfg.read_text())
                         _sm_key = _sm_data.get("apiKey", "")
                         if _sm_key:
-                            import httpx as _httpx
-                            async with _httpx.AsyncClient(timeout=3.0) as _c:
-                                _r = await _c.post(
-                                    "https://api.supermemory.ai/v3/search",
-                                    headers={
-                                        "Authorization": "Bearer " + _sm_key,
-                                        "Content-Type": "application/json",
-                                    },
-                                    json={
-                                        "q": prompt[:500],
-                                        "limit": 3,
-                                        "containerTags": ["mat_personal"],
-                                    },
-                                )
+                            # TTL cache (SQLite, 1-hour, shared across all agents)
+                            import sqlite3 as _sqlite3, hashlib as _hashlib, time as _time_mod
+                            _cache_db = "/root/claude-agents/shared/supermemory-cache.db"
+                            _q_hash = _hashlib.sha256(prompt[:200].encode()).hexdigest()
+                            _cached_response = None
+                            try:
+                                _cdb = _sqlite3.connect(_cache_db, timeout=2)
+                                _cdb.execute("CREATE TABLE IF NOT EXISTS cache(qhash TEXT PRIMARY KEY, response TEXT, ts REAL)")
+                                _cdb.execute("DELETE FROM cache WHERE ts < ?", (_time_mod.time() - 7200,))
+                                _cdb.commit()
+                                _crow = _cdb.execute("SELECT response FROM cache WHERE qhash=? AND ts>?", (_q_hash, _time_mod.time() - 3600)).fetchone()
+                                if _crow:
+                                    _cached_response = _crow[0]
+                                    logger.debug("Supermemory cache HIT", hash=_q_hash[:8])
+                                _cdb.close()
+                            except Exception:
+                                pass
+                            if _cached_response:
+                                import json as _json2
+                                _r_data = _json2.loads(_cached_response)
+                            else:
+                                import httpx as _httpx
+                                async with _httpx.AsyncClient(timeout=3.0) as _c:
+                                    _r = await _c.post(
+                                        "https://api.supermemory.ai/v3/search",
+                                        headers={
+                                            "Authorization": "Bearer " + _sm_key,
+                                            "Content-Type": "application/json",
+                                        },
+                                        json={
+                                            "q": prompt[:500],
+                                            "limit": 3,
+                                            "containerTags": ["mat_personal"],
+                                        },
+                                    )
                                 if _r.status_code == 200:
-                                    _hits = _r.json().get("results", []) or []
+                                    _r_data = _r.json()
+                                    # Cache the response
+                                    try:
+                                        _cdb2 = _sqlite3.connect(_cache_db, timeout=2)
+                                        _cdb2.execute("CREATE TABLE IF NOT EXISTS cache(qhash TEXT PRIMARY KEY, response TEXT, ts REAL)")
+                                        import json as _json3
+                                        _cdb2.execute("INSERT OR REPLACE INTO cache VALUES(?,?,?)", (_q_hash, _json3.dumps(_r_data), _time_mod.time()))
+                                        _cdb2.commit()
+                                        _cdb2.close()
+                                        logger.debug("Supermemory cache STORE", hash=_q_hash[:8])
+                                    except Exception:
+                                        pass
+                            if _cached_response or (_r is not None and _r.status_code == 200):
+                                    _hits = (_r_data if _cached_response else _r.json()).get("results", []) or []
                                     _sm_parts = []
                                     for _h in _hits[:3]:
                                         _score = _h.get("score", 0) or 0
