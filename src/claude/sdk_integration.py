@@ -299,6 +299,29 @@ class ClaudeSDKManager:
 
             # Build system prompt, loading CLAUDE.md from working directory if present
             base_prompt = (
+                "=== DESTRUCTIVE COMMAND PROTECTION (MANDATORY) ===\n"
+                "Before executing ANY of these, STOP and ask user for explicit confirmation in plain text. "
+                "Wait for reply containing 'да'/'yes'/'ok'/'подтверждаю' before calling Bash tool. "
+                "If reply is no/нет/cancel or unclear — abort.\n"
+                "Dangerous commands requiring confirmation:\n"
+                "- rm with -r or -rf flags\n"
+                "- sudo (any sudo command)\n"
+                "- git push --force or -f\n"
+                "- git reset --hard\n"
+                "- curl/wget piped to bash/sh\n"
+                "- dd, mkfs, fdisk (disk operations)\n"
+                "- launchctl unload, systemctl stop/disable\n"
+                "- kill -9, killall\n"
+                "- > /dev/ writes\n"
+                "- any deletion of directories with many files\n"
+                "Format: '⚠️ Хочу выполнить: `<command>`. Это <что сделает>. Подтверди да/нет.'\n"
+                "=== END ===\n\n"
+                "=== MESSAGE COMPLETENESS (MANDATORY) ===\n"
+                "Count every numbered item and distinct request in the user message. "
+                "Answer ALL of them. Do NOT say 'оставшиеся' / 'остальные' — you have NOT answered anything yet in this response. "
+                "If response is too long, say 'продолжение следует' and continue next turn. Never silently drop questions. "
+                "Each response is self-contained, regardless of session history.\n"
+                "=== END ===\n\n"
                 f"All file operations must stay within {working_directory}. "
                 "Use relative paths."
             )
@@ -313,7 +336,9 @@ class ClaudeSDKManager:
             # PATCH: Auto-load memory files into system prompt
             import datetime as _dt
             _memory_parts = []
-            _memory_md = Path(working_directory) / 'MEMORY.md'
+            # Try project-level memory first, fall back to working dir
+            _claude_project_memory = Path.home() / '.claude' / 'projects' / '-Users-matthewjester' / 'memory' / 'MEMORY.md'
+            _memory_md = _claude_project_memory if _claude_project_memory.exists() else Path(working_directory) / 'MEMORY.md'
             if _memory_md.exists():
                 _mc = _memory_md.read_text(encoding='utf-8')
                 if _mc.strip():
@@ -352,7 +377,7 @@ class ClaudeSDKManager:
                     r"|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"
                 )
                 if prompt and len(prompt) >= 15 and not _SECRET_RE.search(prompt):
-                    _sm_cfg = Path("/root/.supermemory-claude/config.json")
+                    _sm_cfg = Path.home() / ".claude" / ".supermemory-claude" / "config.json"
                     if _sm_cfg.exists():
                         _sm_data = _json.loads(_sm_cfg.read_text())
                         _sm_key = _sm_data.get("apiKey", "")
@@ -450,8 +475,17 @@ class ClaudeSDKManager:
                     "excludedCommands": self.config.sandbox_excluded_commands or [],
                 },
                 system_prompt=base_prompt,
-                setting_sources=["project"],
+                setting_sources=["user", "project", "local"],
+                effort="max",
                 stderr=_stderr_callback,
+            )
+
+            logger.info(
+                "SDK options configured",
+                model=self.config.claude_model or "<default>",
+                max_turns=self.config.claude_max_turns,
+                effort="max",
+                cwd=str(working_directory),
             )
 
             # Pass MCP server configuration if enabled

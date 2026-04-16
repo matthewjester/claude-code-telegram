@@ -141,6 +141,21 @@ class ClaudeIntegration:
                 is_error=response.is_error,
             )
 
+            # Save substantive Telegram exchanges to Supermemory (fire-and-forget)
+            # Makes conversations visible to VS Code Claude + future Telegram sessions
+            try:
+                from .memory_saver import save_telegram_exchange
+                asyncio.create_task(
+                    save_telegram_exchange(
+                        user_prompt=prompt,
+                        response_text=response.content or "",
+                        user_id=user_id,
+                        session_id=response.session_id,
+                    )
+                )
+            except Exception as _e:
+                logger.debug("memory_saver dispatch failed", error=str(_e))
+
             return response
 
         except Exception as e:
