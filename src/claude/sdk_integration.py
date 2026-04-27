@@ -402,6 +402,7 @@ class ClaudeSDKManager:
             # Collect messages via ClaudeSDKClient
             messages: List[Message] = []
             interrupted = False
+            timed_out = False
 
             async def _run_client() -> None:
                 client = ClaudeSDKClient(options)
@@ -528,9 +529,15 @@ class ClaudeSDKManager:
                     run_task.cancel()
                     try:
                         await run_task
-                    except asyncio.CancelledError:
+                    except (asyncio.CancelledError, Exception):
                         pass
-                    raise  # timeout — don't retry
+                    timed_out = True
+                    logger.warning(
+                        "Claude SDK timed out — attempting to salvage partial output",
+                        timeout_seconds=self.config.claude_timeout_seconds,
+                        messages_collected=len(messages),
+                    )
+                    break  # timeout — try to salvage partial stream output
                 except CLIConnectionError as exc:
                     if self._is_retryable_error(exc) and attempt < max_attempts - 1:
                         last_exc = exc
@@ -628,6 +635,25 @@ class ClaudeSDKManager:
                 tools_summary = ", ".join(unique_tool_names) or "unknown"
                 content = TASK_COMPLETED_MSG.format(tools_summary=tools_summary)
 
+            # Salvage partial output on timeout (Wave 2 patch)
+            if timed_out:
+                if content and content.strip():
+                    content = (
+                        "⚠️ Ответ обрезан по таймауту "
+                        f"({self.config.claude_timeout_seconds}s) — модель не закрыла стрим. "
+                        "Ниже частичный результат:\n\n"
+                        + content
+                    )
+                    logger.info(
+                        "Returning partial output after timeout",
+                        chars=len(content),
+                    )
+                else:
+                    raise ClaudeTimeoutError(
+                        f"Claude SDK timed out after {self.config.claude_timeout_seconds}s "
+                        "(no partial output to salvage)"
+                    )
+
             # Detect Claude CLI API error fall-through.
             # When CLI exhausts internal retries on Anthropic 4xx/5xx, it gives up
             # and writes "API Error: <code> {...}" as if it were the assistant answer.
@@ -694,6 +720,73 @@ class ClaudeSDKManager:
                 # Append request_id footer for Anthropic support reference
                 if api_request_id:
                     content = f"{content}\n\n<code>req_id: {api_request_id}</code>"
+
+                # Auto-recovery: mark auth_state down on auth/rate/overload (Wave 2)
+                if code in ("401", "403", "429", "529"):
+                    try:
+                        import sys as _sys
+                        if "/root/claude-agents/scripts" not in _sys.path:
+                            _sys.path.insert(0, "/root/claude-agents/scripts")
+                        import auth_state as _as  # noqa: E402
+                        _kind_map = {
+                            "401": "auth_fail",
+                            "403": "auth_fail",
+                            "429": "rate_limit",
+                            "529": "api_5xx",
+                        }
+                        _as.set_down(f"sdk_api_{code}", _kind_map[code])
+                    except Exception as _e:
+                        logger.warning(
+                            "auth_state.set_down failed",
+                            error=str(_e),
+                            api_status=code,
+                        )
+
+            # Synthetic auth error pattern (incident 2026-04-10 format) (Wave 2)
+            if not is_api_error and isinstance(content, str):
+                _lc = content.lower()
+                _synthetic_kind = None
+                if (
+                    "organization does not have access" in _lc
+                    or "authentication_failed" in _lc
+                    or "please login again" in _lc
+                ):
+                    _synthetic_kind = "auth_fail"
+                elif (
+                    "rate_limit" in _lc
+                    or "rate limit" in _lc
+                    or "quota" in _lc
+                ):
+                    _synthetic_kind = "rate_limit"
+                elif "overloaded" in _lc or "api error: 5" in _lc:
+                    _synthetic_kind = "api_5xx"
+                if _synthetic_kind:
+                    try:
+                        import sys as _sys
+                        if "/root/claude-agents/scripts" not in _sys.path:
+                            _sys.path.insert(0, "/root/claude-agents/scripts")
+                        import auth_state as _as2  # noqa: E402
+                        _as2.set_down(
+                            f"sdk_synthetic_{_synthetic_kind}",
+                            _synthetic_kind,
+                        )
+                        logger.warning(
+                            "synthetic auth error detected in content",
+                            error_kind=_synthetic_kind,
+                            content_preview=content[:200],
+                        )
+                        content = (
+                            "⏸ Система на переподключении — подписка/лимиты Anthropic.\n"
+                            "Я запомнил твоё сообщение и отвечу, когда backend вернётся."
+                        )
+                        is_api_error = True
+                        api_error_type = f"synthetic_{_synthetic_kind}"
+                    except Exception as _e:
+                        logger.warning(
+                            "synthetic set_down failed",
+                            error=str(_e),
+                            kind=_synthetic_kind,
+                        )
 
             return ClaudeResponse(
                 content=content,
