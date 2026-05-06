@@ -352,12 +352,12 @@ class MessageOrchestrator:
         self._known_commands: frozenset[str] = frozenset(cmd for cmd, _ in handlers)
 
         for cmd, handler in handlers:
-            app.add_handler(CommandHandler(cmd, self._inject_deps(handler)))
+            app.add_handler(CommandHandler(cmd, self._inject_deps(handler), filters=filters.UpdateType.MESSAGE))
 
         # Text messages -> Claude
         app.add_handler(
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
                 self._inject_deps(self.agentic_text),
             ),
             group=10,
@@ -370,7 +370,7 @@ class MessageOrchestrator:
         # avoid double-firing.
         app.add_handler(
             MessageHandler(
-                filters.COMMAND,
+                filters.UpdateType.MESSAGE & filters.COMMAND,
                 self._inject_deps(self._handle_unknown_command),
             ),
             group=10,
@@ -379,20 +379,20 @@ class MessageOrchestrator:
         # File uploads -> Claude
         app.add_handler(
             MessageHandler(
-                filters.Document.ALL, self._inject_deps(self.agentic_document)
+                filters.UpdateType.MESSAGE & filters.Document.ALL, self._inject_deps(self.agentic_document)
             ),
             group=10,
         )
 
         # Photo uploads -> Claude
         app.add_handler(
-            MessageHandler(filters.PHOTO, self._inject_deps(self.agentic_photo)),
+            MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, self._inject_deps(self.agentic_photo)),
             group=10,
         )
 
         # Voice messages -> transcribe -> Claude
         app.add_handler(
-            MessageHandler(filters.VOICE, self._inject_deps(self.agentic_voice)),
+            MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, self._inject_deps(self.agentic_voice)),
             group=10,
         )
 
@@ -438,27 +438,27 @@ class MessageOrchestrator:
             handlers.append(("sync_threads", command.sync_threads))
 
         for cmd, handler in handlers:
-            app.add_handler(CommandHandler(cmd, self._inject_deps(handler)))
+            app.add_handler(CommandHandler(cmd, self._inject_deps(handler), filters=filters.UpdateType.MESSAGE))
 
         app.add_handler(
             MessageHandler(
-                filters.TEXT & ~filters.COMMAND,
+                filters.UpdateType.MESSAGE & filters.TEXT & ~filters.COMMAND,
                 self._inject_deps(message.handle_text_message),
             ),
             group=10,
         )
         app.add_handler(
             MessageHandler(
-                filters.Document.ALL, self._inject_deps(message.handle_document)
+                filters.UpdateType.MESSAGE & filters.Document.ALL, self._inject_deps(message.handle_document)
             ),
             group=10,
         )
         app.add_handler(
-            MessageHandler(filters.PHOTO, self._inject_deps(message.handle_photo)),
+            MessageHandler(filters.UpdateType.MESSAGE & filters.PHOTO, self._inject_deps(message.handle_photo)),
             group=10,
         )
         app.add_handler(
-            MessageHandler(filters.VOICE, self._inject_deps(message.handle_voice)),
+            MessageHandler(filters.UpdateType.MESSAGE & filters.VOICE, self._inject_deps(message.handle_voice)),
             group=10,
         )
         app.add_handler(
@@ -1625,7 +1625,29 @@ class MessageOrchestrator:
         if args:
             # Switch to named repo
             target_name = args[0]
-            target_path = base / target_name
+
+            # Wave-2 fix C2 (2026-05-01): use SecurityValidator like /cd does in
+            # handlers/command.py:644. Old code only had `is_dir()` check, so
+            # `/repo ../../../etc` resolved to `/etc`, passed is_dir(), and set
+            # current_directory outside approved_directory sandbox. SDK-level
+            # `can_use_tool` then validated against the now-attacker-controlled
+            # working_directory, fully escaping the sandbox.
+            security_validator = context.bot_data.get("security_validator")
+            if security_validator:
+                valid, resolved, validate_error = (
+                    security_validator.validate_path(target_name, base)
+                )
+                if not valid:
+                    await update.message.reply_text(
+                        f"❌ <b>Access Denied</b>\n\n"
+                        f"{validate_error or 'Path traversal blocked'}",
+                        parse_mode="HTML",
+                    )
+                    return
+                target_path = resolved
+            else:
+                target_path = base / target_name
+
             if not target_path.is_dir():
                 await update.message.reply_text(
                     f"Directory not found: <code>{escape_html(target_name)}</code>",

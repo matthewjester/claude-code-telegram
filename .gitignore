@@ -147,3 +147,7 @@ sessions/
 backups/
 uploads/
 config/mcp.json
+# Local stale files (added 2026-05-06 r3)
+.env.bak*
+*.bak-edit-fix-*
+mcp-servers.json

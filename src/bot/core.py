@@ -15,6 +15,7 @@ from telegram import Update
 from telegram.ext import (
     AIORateLimiter,
     Application,
+    CallbackQueryHandler,
     ContextTypes,
     Defaults,
     MessageHandler,
@@ -123,31 +124,27 @@ class ClaudeCodeBot:
         from .middleware.security import security_middleware
 
         # Middleware runs in order of group numbers (lower = earlier)
-        # Security middleware first (validate inputs)
-        self.app.add_handler(
-            MessageHandler(
-                filters.ALL, self._create_middleware_handler(security_middleware)
-            ),
-            group=-3,
-        )
+        # Phase 3.3 r3 fix (2026-05-06): добавлен CallbackQueryHandler для каждого middleware.
+        # Codex r3 P0: «callback_query разрешены в allowed_updates, но middleware только
+        # MessageHandler — callback bypass auth/security/rate limit». Без этого fix unauthorized
+        # user мог проскочить authorization через нажатие inline-кнопки.
+        def _add_middleware_pair(middleware_func: Callable, group: int) -> None:
+            wrapped = self._create_middleware_handler(middleware_func)
+            self.app.add_handler(
+                MessageHandler(filters.ALL, wrapped), group=group
+            )
+            self.app.add_handler(
+                CallbackQueryHandler(wrapped), group=group
+            )
 
-        # Authentication second
-        self.app.add_handler(
-            MessageHandler(
-                filters.ALL, self._create_middleware_handler(auth_middleware)
-            ),
-            group=-2,
-        )
+        # Security middleware first (validate inputs) — group -3
+        _add_middleware_pair(security_middleware, -3)
+        # Authentication second — group -2
+        _add_middleware_pair(auth_middleware, -2)
+        # Rate limiting third — group -1
+        _add_middleware_pair(rate_limit_middleware, -1)
 
-        # Rate limiting third
-        self.app.add_handler(
-            MessageHandler(
-                filters.ALL, self._create_middleware_handler(rate_limit_middleware)
-            ),
-            group=-1,
-        )
-
-        logger.info("Middleware added to bot")
+        logger.info("Middleware added to bot (MessageHandler + CallbackQueryHandler at -3/-2/-1)")
 
     def _create_middleware_handler(self, middleware_func: Callable) -> Callable:
         """Create middleware handler that injects dependencies.
@@ -212,21 +209,27 @@ class ClaudeCodeBot:
             self.is_running = True
 
             if self.settings.webhook_url:
-                # Webhook mode
-                await self.app.run_webhook(
+                # Phase 3.3 r3 fix (2026-05-06): manual lifecycle вместо run_webhook.
+                # Codex r3 P0: «run_webhook() — convenience method, который сам делает
+                # initialize/start/updater/shutdown. Mixing с уже сделанным app.initialize()
+                # на line 93 → broken lifecycle». PTB docs рекомендуют manual lifecycle.
+                await self.app.start()
+                await self.app.updater.start_webhook(
                     listen="0.0.0.0",
                     port=self.settings.webhook_port,
                     url_path=self.settings.webhook_path,
                     webhook_url=self.settings.webhook_url,
                     drop_pending_updates=True,
-                    allowed_updates=Update.ALL_TYPES,
+                    allowed_updates=["message", "callback_query"],
                 )
+                # Keep running до manual stop (как в polling режиме)
+                while self.is_running:
+                    await asyncio.sleep(1)
             else:
-                # Polling mode - initialize and start polling manually
-                await self.app.initialize()
+                # Polling mode — manual lifecycle. self.app.initialize() уже сделан в setup() (line 93).
                 await self.app.start()
                 await self.app.updater.start_polling(
-                    allowed_updates=Update.ALL_TYPES,
+                    allowed_updates=["message", "callback_query"],
                     drop_pending_updates=True,
                 )
 
@@ -250,17 +253,18 @@ class ClaudeCodeBot:
         try:
             self.is_running = False  # Stop the main loop first
 
-            # Shutdown feature registry
-            if self.feature_registry:
-                self.feature_registry.shutdown()
-
             if self.app:
-                # Stop the updater if it's running
-                if self.app.updater.running:
+                # Phase 3.3 r3 fix (2026-05-06): защита lifecycle — codex r3 P1.
+                # Stop updater first (если running), потом app stop, потом shutdown.
+                # feature_registry.shutdown() ПОСЛЕ updater stop — иначе in-flight
+                # updates работают с закрытыми session/resources.
+                if self.app.updater and self.app.updater.running:
                     await self.app.updater.stop()
-
-                # Stop the application
-                await self.app.stop()
+                if self.app.running:
+                    await self.app.stop()
+                # Now shutdown feature registry (in-flight updates уже завершены)
+                if self.feature_registry:
+                    self.feature_registry.shutdown()
                 await self.app.shutdown()
 
             logger.info("Bot stopped successfully")
