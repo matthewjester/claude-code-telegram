@@ -220,7 +220,7 @@ class ClaudeCodeBot:
                     url_path=self.settings.webhook_path,
                     webhook_url=self.settings.webhook_url,
                     drop_pending_updates=True,
-                    allowed_updates=["message", "callback_query"],
+                    allowed_updates=["message", "edited_message", "callback_query", "chat_member", "my_chat_member"],
                 )
                 # Keep running до manual stop (как в polling режиме)
                 while self.is_running:
@@ -229,7 +229,7 @@ class ClaudeCodeBot:
                 # Polling mode — manual lifecycle. self.app.initialize() уже сделан в setup() (line 93).
                 await self.app.start()
                 await self.app.updater.start_polling(
-                    allowed_updates=["message", "callback_query"],
+                    allowed_updates=["message", "edited_message", "callback_query", "chat_member", "my_chat_member"],
                     drop_pending_updates=True,
                 )
 
