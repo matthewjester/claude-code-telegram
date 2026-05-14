@@ -126,39 +126,13 @@ class RateLimiter:
     def _check_request_rate(
         self, user_id: int, tokens: int
     ) -> Tuple[bool, Optional[str]]:
-        """Check request rate limit."""
-        bucket = self._get_or_create_bucket(user_id)
-
-        if bucket.consume(tokens):
-            return True, None
-
-        wait_time = bucket.get_wait_time(tokens)
-        status = bucket.get_status()
-
-        message = (
-            f"Rate limit exceeded. Please wait {wait_time:.1f} seconds "
-            f"before making more requests. "
-            f"Bucket: {status['tokens']:.1f}/{status['capacity']} tokens available."
-        )
-        return False, message
+        # mat is the only user — internal rate limit disabled, Telegram API has its own throttling
+        return True, None
 
     def _check_cost_limit(
         self, user_id: int, cost: float
     ) -> Tuple[bool, Optional[str]]:
-        """Check cost-based limit."""
-        # Reset cost tracker if enough time has passed
-        self._maybe_reset_cost_tracker(user_id)
-
-        current_cost = self.cost_tracker[user_id]
-        if current_cost + cost > self.config.claude_max_cost_per_user:
-            remaining = max(0, self.config.claude_max_cost_per_user - current_cost)
-            message = (
-                f"Cost limit exceeded. Remaining budget: ${remaining:.2f}. "
-                f"Current usage: ${current_cost:.2f}/"
-                f"${self.config.claude_max_cost_per_user:.2f}"
-            )
-            return False, message
-
+        # mat is the only user — cost limit disabled, hard cap lives in Anthropic billing dashboard
         return True, None
 
     def _consume_request_tokens(self, user_id: int, tokens: int) -> None:
